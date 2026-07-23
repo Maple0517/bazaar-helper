@@ -26,10 +26,12 @@ from combat_simulator import (
     OverhealConfig,
     PlacedCard,
     ChargePortState,
+    action_path_sort_key,
     action_performed_key,
     apply_attribute_operation,
     build_current_board_placements,
     card_attr_with_bonus,
+    card_enchantment,
     card_width,
     card_label,
     card_tags,
@@ -52,6 +54,7 @@ from combat_simulator import (
     is_skill_card,
     item_timing_config,
     matches_card,
+    normalize_enchantment,
     normalize_tag,
     normalize_offense_attr,
     pick_x_most,
@@ -78,6 +81,8 @@ SUPPORTED_RULE_ACTIONS = {
     "TActionCardDisable",
     "TActionCardTransform",
     "TActionCardTransformDestroyed",
+    "TActionCardEnchant",
+    "TActionCardEnchantRandom",
     "TActionCardFlyingStart",
     "TActionCardFlyingStop",
     "TActionCardFlyingToggle",
@@ -111,6 +116,10 @@ SUPPORTED_ON_USE_ACTIONS = {
     "TActionPlayerHealApply",
     "TActionPlayerRegenApply",
 }
+SELF_ON_USE_PLAYER_ACTIONS = SUPPORTED_ON_USE_ACTIONS | {
+    "TActionPlayerShieldApply",
+    "TActionPlayerRageApply",
+}
 SUPPORTED_ACTIONS = SUPPORTED_RULE_ACTIONS | SUPPORTED_ON_USE_ACTIONS
 TWO_SIDED_RULE_ACTIONS = {
     "TActionAnd",
@@ -125,6 +134,8 @@ TWO_SIDED_RULE_ACTIONS = {
     "TActionCardDisable",
     "TActionCardTransform",
     "TActionCardTransformDestroyed",
+    "TActionCardEnchant",
+    "TActionCardEnchantRandom",
     "TActionCardFlyingStart",
     "TActionCardFlyingStop",
     "TActionCardFlyingToggle",
@@ -145,6 +156,7 @@ TWO_SIDED_RULE_ACTIONS = {
     "TActionPlayerRegenApply",
     "TActionPlayerRageApply",
     "TActionPlayerModifyAttribute",
+    "TActionPlayerReviveHeal",
     "TActionCardModifyAttribute",
 }
 AMOUNTLESS_RULE_ACTIONS = {
@@ -159,6 +171,9 @@ AMOUNTLESS_RULE_ACTIONS = {
     "TActionCardTransform",
     "TActionCardRepair",
     "TActionCardTransformDestroyed",
+    "TActionCardEnchant",
+    "TActionCardEnchantRandom",
+    "TActionPlayerReviveHeal",
 }
 RUNTIME_CARD_STATES = {"flying", "heated", "chilled"}
 RUNTIME_SIDE_STATES = {"enraged"}
@@ -234,6 +249,18 @@ STATUS_DURATION_REDUCTION_ATTRS = {
     "slow": "PercentSlowReduction",
     "haste": "PercentHasteReduction",
 }
+NONCOMBAT_UNSUPPORTED_TRIGGERS = {
+    "TTriggerOnCardPurchased",
+    "TTriggerOnCardSold",
+    "TTriggerOnCardSelected",
+    "TTriggerOnDayStarted",
+    "TTriggerOnEncounterCardsDealt",
+    "TTriggerOnEncounterSelected",
+    "TTriggerOnFightEnded",
+    "TTriggerOnHourStarted",
+}
+NONCOMBAT_UNSUPPORTED_ACTIONS = {"TActionGameSpawnCards", "TActionCardUpgrade"}
+NONCOMBAT_UNSUPPORTED_ATTRIBUTES = {"BuyPrice", "SellPrice"}
 MAX_TRIGGER_DEPTH = 8
 TAG_AURA_SOURCE_PREFIX = "tag-aura:"
 TAG_AURA_ACTIONS = {"TAuraActionCardAddTagsList", "TAuraActionCardAddTagsBySource"}
@@ -730,6 +757,18 @@ def _simulate_two_sided_battle(
     _initialize_runtime_state_auras(player, monster, timeline, rng, duration_sec)
     _refresh_runtime_state_auras(player, monster, scheduler, 0.0, timeline, rng)
     _run_fight_started_actions(player, monster, rules_by_source, scheduler, timeline, rng, duration_sec, card_index)
+    _run_player_attribute_changed_rules_for_events(
+        player,
+        monster,
+        rules_by_source,
+        scheduler,
+        0,
+        0.0,
+        timeline,
+        rng,
+        duration_sec=duration_sec,
+        card_index=card_index,
+    )
     _refresh_runtime_state_auras(player, monster, scheduler, 0.0, timeline, rng)
     if _battle_winner(player, monster):
         return _battle_outcome(player, monster, 0.0, timeline)
@@ -794,16 +833,43 @@ def _simulate_two_sided_battle(
         _refresh_runtime_state_auras(player, monster, scheduler, now, timeline, rng)
 
         if now + epsilon >= next_burn_tick:
+            event_cursor = len(timeline)
             _process_burn_tick(player, monster, now, timeline)
+            _run_player_attribute_changed_rules_for_events(
+                player,
+                monster,
+                rules_by_source,
+                scheduler,
+                event_cursor,
+                now,
+                timeline,
+                rng,
+                duration_sec=duration_sec,
+                card_index=card_index,
+            )
             next_burn_tick += 0.5
         if now + epsilon >= next_second_tick:
+            event_cursor = len(timeline)
             _process_second_tick(player, monster, now, timeline)
+            _run_player_attribute_changed_rules_for_events(
+                player,
+                monster,
+                rules_by_source,
+                scheduler,
+                event_cursor,
+                now,
+                timeline,
+                rng,
+                duration_sec=duration_sec,
+                card_index=card_index,
+            )
             next_second_tick += 1.0
         _refresh_runtime_state_auras(player, monster, scheduler, now, timeline, rng)
         if _battle_winner(player, monster):
             break
 
         if now + epsilon >= sandstorm_time:
+            event_cursor = len(timeline)
             if _process_sandstorm_time(
                 player,
                 monster,
@@ -818,6 +884,18 @@ def _simulate_two_sided_battle(
                 card_index=card_index,
             ):
                 end_reason = "sandstorm"
+            _run_player_attribute_changed_rules_for_events(
+                player,
+                monster,
+                rules_by_source,
+                scheduler,
+                event_cursor,
+                now,
+                timeline,
+                rng,
+                duration_sec=duration_sec,
+                card_index=card_index,
+            )
             _refresh_runtime_state_auras(player, monster, scheduler, now, timeline, rng)
             if _battle_winner(player, monster):
                 break
@@ -836,6 +914,7 @@ def _simulate_two_sided_battle(
             elif event.kind == "COOLDOWN_MODIFIER_EXPIRED":
                 _expire_cooldown_modifier(event, scheduler, now, timeline)
             elif event.kind == "ITEM_USED" and event.ref is not None:
+                event_cursor = len(timeline)
                 _fire_battle_card(
                     event.ref,
                     player,
@@ -848,6 +927,18 @@ def _simulate_two_sided_battle(
                     forced=event.forced,
                     cast_index=event.cast_index,
                     requested_time=event.requested_time,
+                    card_index=card_index,
+                )
+                _run_player_attribute_changed_rules_for_events(
+                    player,
+                    monster,
+                    rules_by_source,
+                    scheduler,
+                    event_cursor,
+                    now,
+                    timeline,
+                    rng,
+                    duration_sec=duration_sec,
                     card_index=card_index,
                 )
             _refresh_runtime_state_auras(player, monster, scheduler, now, timeline, rng)
@@ -1371,6 +1462,77 @@ def _add_runtime_tags(
     timeline: list[dict[str, Any]],
 ) -> bool:
     return _set_runtime_tags_from_source(target, source_id, tags, source_side, source, now, timeline)
+
+
+def _pick_enchantment_for_rule(rule: Any, rng: Callable[[], float] | None) -> str:
+    if rule.action_type == "TActionCardEnchant":
+        return normalize_enchantment(get_field(rule.raw_action, "Enchantment", default=""))
+    entries = get_field(rule.raw_action, "Enchantments", default=[]) or []
+    weighted: list[tuple[str, float]] = []
+    for entry in entries:
+        enchantment = normalize_enchantment(get_field(entry, "Enchantment", default=""))
+        if not enchantment:
+            continue
+        try:
+            weight = float(get_field(entry, "Weight", default=1) or 1)
+        except (TypeError, ValueError):
+            weight = 1.0
+        if weight > 0:
+            weighted.append((enchantment, weight))
+    if not weighted:
+        return ""
+    total = sum(weight for _, weight in weighted)
+    roll = 0.0 if rng is None else max(0.0, min(total, rng() * total))
+    running = 0.0
+    for enchantment, weight in weighted:
+        running += weight
+        if roll <= running:
+            return enchantment
+    return weighted[-1][0]
+
+
+def _apply_card_enchantment(
+    target: BattleCardRef,
+    source_side: BattleSide,
+    source: PlacedCard,
+    enchantment: str,
+    rule: Any,
+    now: float,
+    timeline: list[dict[str, Any]],
+) -> bool:
+    if not enchantment:
+        return False
+    existing = card_enchantment(target.card)
+    if existing and bool(get_field(rule.raw_action, "PreventOverride", default=False)):
+        timeline.append(
+            _battle_event(
+                now,
+                source_side.name,
+                target.side.name,
+                "enchant-ignored",
+                card_label(source),
+                0.0,
+                target=card_label(target.card),
+                enchantment=enchantment,
+                existing_enchantment=existing,
+            )
+        )
+        return False
+    target.card.card["enchantment"] = enchantment
+    timeline.append(
+        _battle_event(
+            now,
+            source_side.name,
+            target.side.name,
+            "enchant",
+            card_label(source),
+            1.0,
+            target=card_label(target.card),
+            enchantment=enchantment,
+            previous_enchantment=existing or None,
+        )
+    )
+    return True
 
 
 def _set_runtime_tags_from_source(
@@ -2361,6 +2523,282 @@ def _run_card_attribute_changed_rules(
                 )
 
 
+def _run_player_attribute_changed_rules_for_events(
+    player: BattleSide,
+    monster: BattleSide,
+    rules_by_source: dict[str, list[Any]],
+    scheduler: BattleEventScheduler,
+    start_index: int,
+    now: float,
+    timeline: list[dict[str, Any]],
+    rng: Callable[[], float] | None,
+    *,
+    duration_sec: float,
+    trigger_depth: int = 0,
+    card_index: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    cursor = max(0, int(start_index))
+    guard = 0
+    while cursor < len(timeline) and guard < 240:
+        guard += 1
+        event = timeline[cursor]
+        cursor += 1
+        if str(event.get("kind") or "") == "player-died":
+            died_side = _side_by_name(player, monster, str(event.get("target_side") or event.get("side") or ""))
+            if died_side is None:
+                continue
+            trigger_card = _first_event_card(died_side)
+            if trigger_card is None:
+                continue
+            _run_player_died_triggered_rules(
+                player,
+                monster,
+                rules_by_source,
+                scheduler,
+                now,
+                timeline,
+                rng,
+                died_side=died_side,
+                trigger_card=trigger_card,
+                duration_sec=duration_sec,
+                trigger_depth=trigger_depth + 1,
+                card_index=card_index,
+            )
+            continue
+        before = event.get("before_health")
+        after = event.get("after_health")
+        attribute = "Health"
+        if before is None or after is None:
+            kind = str(event.get("kind") or "")
+            if kind not in {"burn-apply", "poison-apply", "burn-cleansed", "poison-cleansed"}:
+                continue
+            try:
+                value = float(event.get("value") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if value <= 0:
+                continue
+            attribute = "Burn" if "burn" in kind else "Poison"
+            if "cleansed" in kind:
+                old_value = value
+                new_value = 0.0
+            else:
+                old_value = 0.0
+                new_value = value
+        else:
+            try:
+                old_value = float(before)
+                new_value = float(after)
+            except (TypeError, ValueError):
+                continue
+        if abs(new_value - old_value) <= 1e-9:
+            continue
+        changed_side = _side_by_name(player, monster, str(event.get("target_side") or event.get("side") or ""))
+        if changed_side is None:
+            continue
+        trigger_card = _first_event_card(changed_side)
+        if trigger_card is None:
+            continue
+        _run_player_attribute_changed_rules(
+            player,
+            monster,
+            rules_by_source,
+            scheduler,
+            now,
+            timeline,
+            rng,
+            changed_side=changed_side,
+            trigger_card=trigger_card,
+            attribute=attribute,
+            old_value=old_value,
+            new_value=new_value,
+            duration_sec=duration_sec,
+            trigger_depth=trigger_depth + 1,
+            card_index=card_index,
+        )
+
+
+def _run_player_attribute_changed_rules(
+    player: BattleSide,
+    monster: BattleSide,
+    rules_by_source: dict[str, list[Any]],
+    scheduler: BattleEventScheduler,
+    now: float,
+    timeline: list[dict[str, Any]],
+    rng: Callable[[], float] | None,
+    *,
+    changed_side: BattleSide,
+    trigger_card: PlacedCard,
+    attribute: str,
+    old_value: float,
+    new_value: float,
+    duration_sec: float,
+    trigger_depth: int = 0,
+    card_index: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    if trigger_depth >= MAX_TRIGGER_DEPTH:
+        timeline.append(
+            _battle_event(
+                now,
+                changed_side.name,
+                changed_side.name,
+                "trigger-depth-limited",
+                attribute,
+                trigger_depth,
+                trigger="TTriggerOnPlayerAttributeChanged",
+            )
+        )
+        return
+    delta = float(new_value) - float(old_value)
+    if abs(delta) <= 1e-9:
+        return
+    performed = {
+        "player_attribute_changed": 1,
+        "attribute_delta": delta,
+        "damage": 1 if delta < 0 else 0,
+        "heal": 1 if delta > 0 else 0,
+    }
+    fired_ref = BattleCardRef(changed_side, trigger_card)
+    for source_side, other_side in ((player, monster), (monster, player)):
+        for source in source_side.cards:
+            if is_card_destroyed(source_side, source) or not _is_current_card_instance(source_side, source):
+                continue
+            for rule in rules_by_source.get(source.placement_id, []):
+                if "playerattributechanged" not in str(rule.trigger_type or "").lower():
+                    continue
+                if str(rule.trigger_attribute_changed or "").lower() != str(attribute or "").lower():
+                    continue
+                if not _attribute_change_type_matches(rule.trigger_change_type, delta):
+                    continue
+                if not _trigger_side_matches(source_side, changed_side, rule):
+                    continue
+                if not _consume_trigger_count(source_side, source, rule, fired_ref, now, timeline):
+                    continue
+                amount = max(0.0, _battle_rule_amount(source_side, other_side, source, rule, performed))
+                preview_amount = _effective_rule_amount(source_side, source, rule, amount, 1)
+                if preview_amount <= 0 and rule.action_type not in AMOUNTLESS_RULE_ACTIONS:
+                    continue
+                timeline.append(
+                    _battle_event(
+                        now,
+                        source_side.name,
+                        changed_side.name,
+                        "player-attribute-triggered",
+                        card_label(source),
+                        delta,
+                        attribute=attribute,
+                        old_value=old_value,
+                        new_value=new_value,
+                        trigger_change_type=str(rule.trigger_change_type or ""),
+                    )
+                )
+                _apply_battle_rule(
+                    player,
+                    monster,
+                    source_side,
+                    other_side,
+                    source,
+                    trigger_card,
+                    rule,
+                    amount,
+                    1,
+                    scheduler,
+                    now,
+                    timeline,
+                    rng,
+                    rules_by_source,
+                    duration_sec,
+                    dict(performed),
+                    trigger_depth=trigger_depth + 1,
+                    card_index=card_index,
+                )
+
+
+def _run_player_died_triggered_rules(
+    player: BattleSide,
+    monster: BattleSide,
+    rules_by_source: dict[str, list[Any]],
+    scheduler: BattleEventScheduler,
+    now: float,
+    timeline: list[dict[str, Any]],
+    rng: Callable[[], float] | None,
+    *,
+    died_side: BattleSide,
+    trigger_card: PlacedCard,
+    duration_sec: float,
+    trigger_depth: int = 0,
+    card_index: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    if trigger_depth >= MAX_TRIGGER_DEPTH:
+        timeline.append(
+            _battle_event(
+                now,
+                died_side.name,
+                died_side.name,
+                "trigger-depth-limited",
+                "player-died",
+                trigger_depth,
+                trigger="TTriggerOnPlayerDied",
+            )
+        )
+        return
+    performed = {"player_died": 1}
+    fired_ref = BattleCardRef(died_side, trigger_card)
+    for source_side, other_side in ((player, monster), (monster, player)):
+        for source in source_side.cards:
+            if is_card_destroyed(source_side, source) or not _is_current_card_instance(source_side, source):
+                continue
+            for rule in rules_by_source.get(source.placement_id, []):
+                if "playerdied" not in str(rule.trigger_type or "").lower():
+                    continue
+                if not _trigger_side_matches(source_side, died_side, rule):
+                    continue
+                if not _consume_trigger_count(source_side, source, rule, fired_ref, now, timeline):
+                    continue
+                amount = max(0.0, _battle_rule_amount(source_side, other_side, source, rule, performed))
+                preview_amount = _effective_rule_amount(source_side, source, rule, amount, 1)
+                if preview_amount <= 0 and rule.action_type not in AMOUNTLESS_RULE_ACTIONS:
+                    continue
+                timeline.append(
+                    _battle_event(
+                        now,
+                        source_side.name,
+                        died_side.name,
+                        "player-died-triggered",
+                        card_label(source),
+                        amount,
+                    )
+                )
+                _apply_battle_rule(
+                    player,
+                    monster,
+                    source_side,
+                    other_side,
+                    source,
+                    trigger_card,
+                    rule,
+                    amount,
+                    1,
+                    scheduler,
+                    now,
+                    timeline,
+                    rng,
+                    rules_by_source,
+                    duration_sec,
+                    dict(performed),
+                    trigger_depth=trigger_depth + 1,
+                    card_index=card_index,
+                )
+
+
+def _side_by_name(player: BattleSide, monster: BattleSide, name: str) -> BattleSide | None:
+    if name == player.name:
+        return player
+    if name == monster.name:
+        return monster
+    return None
+
+
 def _run_overheal_triggered_rules(
     player: BattleSide,
     monster: BattleSide,
@@ -2952,6 +3390,39 @@ def _fire_battle_card(
         )
     source_side.uses[fired.placement_id] = source_side.uses.get(fired.placement_id, 0.0) + 1.0
 
+    performed = {
+        "damage": 0,
+        "burn": 0,
+        "poison": 0,
+        "burn_cleanse": 0,
+        "poison_cleanse": 0,
+        "crit": 0,
+        "slow": 0,
+        "haste": 0,
+        "freeze": 0,
+        "reload": 0,
+        "destruction": 0,
+        "shield": 0,
+        "heal": 0,
+        "regen": 0,
+        "rage": 0,
+        "attribute_delta": 0,
+        "enraged": 0,
+    }
+    pre_applied_rule_ids = _run_pre_damage_self_on_fire_rules(
+        player,
+        monster,
+        rules_by_source,
+        scheduler,
+        now,
+        timeline,
+        rng,
+        fired_ref=ref,
+        performed=performed,
+        casts=casts,
+        card_index=card_index,
+    )
+
     merged_bonus = _merged_bonus(source_side)
     crit_multiplier, crits = crit_multiplier_for_casts(fired, source_side.cards, merged_bonus, casts, rng)
     damage = _battle_amount(
@@ -3011,25 +3482,14 @@ def _fire_battle_card(
     )
     regen = _battle_amount(fired, source_side, "TActionPlayerRegenApply", "RegenApplyAmount", casts, crit_multiplier)
     rage = _battle_amount(fired, source_side, "TActionPlayerRageApply", "RageApplyAmount", casts, 1.0)
-    performed = {
-        "damage": casts if damage > 0 else 0,
-        "burn": casts if burn > 0 else 0,
-        "poison": casts if poison > 0 else 0,
-        "burn_cleanse": 0,
-        "poison_cleanse": 0,
-        "crit": crits,
-        "slow": 0,
-        "haste": 0,
-        "freeze": 0,
-        "reload": 0,
-        "destruction": 0,
-        "shield": casts if shield > 0 else 0,
-        "heal": 0,
-        "regen": casts if regen > 0 else 0,
-        "rage": casts if rage > 0 else 0,
-        "attribute_delta": rage,
-        "enraged": 0,
-    }
+    performed["damage"] = casts if damage > 0 else 0
+    performed["burn"] = casts if burn > 0 else 0
+    performed["poison"] = casts if poison > 0 else 0
+    performed["crit"] = crits
+    performed["shield"] = casts if shield > 0 else 0
+    performed["regen"] = casts if regen > 0 else 0
+    performed["rage"] = casts if rage > 0 else 0
+    performed["attribute_delta"] = rage
 
     if damage:
         actual = _apply_damage(source_side, target_side, damage, now, card_label(fired), "use", timeline)
@@ -3109,6 +3569,7 @@ def _fire_battle_card(
         fired_ref=ref,
         performed=performed,
         casts=casts,
+        skip_rule_ids=pre_applied_rule_ids,
         card_index=card_index,
     )
 
@@ -3184,6 +3645,89 @@ def _run_fight_started_actions(
                 )
 
 
+def _rule_execution_sort_key(rule: Any) -> tuple[int, int, tuple[int, ...], str]:
+    return (
+        int(getattr(rule, "priority_rank", 30) or 30),
+        int(getattr(rule, "source_order", 0) or 0),
+        action_path_sort_key(getattr(rule, "action_path", "0")),
+        str(getattr(rule, "action_type", "")),
+    )
+
+
+def _matches_direct_self_on_fire_rule(source_side: BattleSide, source: PlacedCard, rule: Any, fired_ref: BattleCardRef, performed: dict[str, float]) -> bool:
+    return (
+        source_side is fired_ref.side
+        and source.placement_id == fired_ref.card.placement_id
+        and "." not in str(getattr(rule, "action_path", "0"))
+        and _battle_trigger_matches(source_side, fired_ref.side, source, fired_ref.card, rule, performed)
+    )
+
+
+def _run_pre_damage_self_on_fire_rules(
+    player: BattleSide,
+    monster: BattleSide,
+    rules_by_source: dict[str, list[Any]],
+    scheduler: BattleEventScheduler,
+    now: float,
+    timeline: list[dict[str, Any]],
+    rng: Callable[[], float] | None,
+    *,
+    fired_ref: BattleCardRef,
+    performed: dict[str, float],
+    casts: int,
+    card_index: dict[str, dict[str, Any]] | None = None,
+) -> set[str]:
+    source_side = fired_ref.side
+    other_side = _opponent(player, monster, source_side)
+    source = fired_ref.card
+    matching_rules = [
+        rule
+        for rule in rules_by_source.get(source.placement_id, [])
+        if _matches_direct_self_on_fire_rule(source_side, source, rule, fired_ref, performed)
+    ]
+    first_player_action_key = min(
+        (_rule_execution_sort_key(rule) for rule in matching_rules if rule.action_type in SELF_ON_USE_PLAYER_ACTIONS),
+        default=None,
+    )
+    if first_player_action_key is None:
+        return set()
+
+    applied_rule_ids: set[str] = set()
+    for rule in matching_rules:
+        rule_id = str(getattr(rule, "effect_id", "") or "")
+        if rule.action_type in SELF_ON_USE_PLAYER_ACTIONS or _rule_execution_sort_key(rule) >= first_player_action_key:
+            continue
+        if not _consume_trigger_count(source_side, source, rule, fired_ref, now, timeline):
+            continue
+        amount = max(0.0, _battle_rule_amount(source_side, other_side, source, rule, performed)) * casts
+        preview_amount = _effective_rule_amount(source_side, source, rule, amount, casts)
+        if preview_amount <= 0 and rule.action_type not in AMOUNTLESS_RULE_ACTIONS:
+            continue
+        _apply_battle_rule(
+            player,
+            monster,
+            source_side,
+            other_side,
+            source,
+            fired_ref.card,
+            rule,
+            amount,
+            casts,
+            scheduler,
+            now,
+            timeline,
+            rng,
+            rules_by_source,
+            math.inf,
+            performed,
+            trigger_depth=1,
+            card_index=card_index,
+        )
+        if rule_id:
+            applied_rule_ids.add(rule_id)
+    return applied_rule_ids
+
+
 def _run_triggered_rules(
     player: BattleSide,
     monster: BattleSide,
@@ -3197,6 +3741,7 @@ def _run_triggered_rules(
     performed: dict[str, float],
     casts: int,
     trigger_depth: int = 0,
+    skip_rule_ids: set[str] | None = None,
     card_index: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     if trigger_depth >= MAX_TRIGGER_DEPTH:
@@ -3207,6 +3752,8 @@ def _run_triggered_rules(
             if is_card_destroyed(source_side, source):
                 continue
             for rule in rules_by_source.get(source.placement_id, []):
+                if skip_rule_ids and str(getattr(rule, "effect_id", "") or "") in skip_rule_ids:
+                    continue
                 lower_trigger = rule.trigger_type.lower()
                 if (
                     "fightstarted" in lower_trigger
@@ -3380,19 +3927,7 @@ def _consume_trigger_count(
 
 def _skip_self_on_fire_rule(source: PlacedCard, rule: Any, fired_ref: BattleCardRef) -> bool:
     return (
-        rule.action_type
-        in {
-            "TActionPlayerDamage",
-            "TActionPlayerBurnApply",
-            "TActionPlayerPoisonApply",
-            "TActionPlayerShieldApply",
-            "TActionPlayerHealApply",
-            "TActionPlayerHeal",
-            "TActionPlayerBurnRemove",
-            "TActionPlayerPoisonRemove",
-            "TActionPlayerRegenApply",
-            "TActionPlayerRageApply",
-        }
+        rule.action_type in SELF_ON_USE_PLAYER_ACTIONS
         and rule.trigger_type == "TTriggerOnCardFired"
         and source.placement_id == fired_ref.card.placement_id
         and "." not in str(getattr(rule, "action_path", "0"))
@@ -3757,6 +4292,13 @@ def _apply_battle_rule(
                     trigger_depth=trigger_depth + 1,
                     card_index=card_index,
                 )
+    elif rule.action_type in {"TActionCardEnchant", "TActionCardEnchantRandom"}:
+        enchanted = 0
+        for target in targets:
+            enchantment = _pick_enchantment_for_rule(rule, rng)
+            if _apply_card_enchantment(target, source_side, source, enchantment, rule, now, timeline):
+                enchanted += 1
+        performed["enchant"] = performed.get("enchant", 0) + enchanted
     elif rule.action_type in {"TActionCardAddTagsList", "TActionCardAddTagsRandom", "TActionCardAddTagsBySource"}:
         added = 0
         for target in targets:
@@ -4174,6 +4716,22 @@ def _apply_player_action(
             trigger_depth=trigger_depth + 1,
             card_index=card_index,
         )
+    elif rule.action_type == "TActionPlayerReviveHeal":
+        if target_side.health <= 0:
+            revived = amount if amount > 0 else target_side.max_health * 0.5
+            target_side.health = min(target_side.max_health, max(1.0, revived))
+            target_side.shield = 0.0
+            timeline.append(
+                _battle_event(
+                    now,
+                    source_side.name,
+                    target_side.name,
+                    "revive",
+                    card_label(source),
+                    target_side.health,
+                    revive_consumed=True,
+                )
+            )
     elif rule.action_type == "TActionPlayerRegenApply":
         target_side.regen_stack += amount
         timeline.append(_battle_event(now, source_side.name, target_side.name, "regen-apply", card_label(source), amount))
@@ -4461,6 +5019,7 @@ def _battle_trigger_matches(
         "performedoverheal": "overheal",
         "performedregen": "regen",
         "performedreload": "reload",
+        "performeddestruction": "destruction",
         "cardcritted": "crit",
         "critted": "crit",
     }
@@ -4603,6 +5162,20 @@ def destroy_card(
             target=target,
             performed={"destroyed": 1},
             duration_sec=duration_sec,
+            trigger_depth=trigger_depth + 1,
+            card_index=card_index,
+        )
+        _run_state_triggered_rules(
+            player,
+            monster,
+            rules_by_source,
+            scheduler,
+            now,
+            timeline,
+            rng,
+            event_side=source_side,
+            event_card=source,
+            performed={"destruction": 1},
             trigger_depth=trigger_depth + 1,
             card_index=card_index,
         )
@@ -6061,6 +6634,8 @@ def _evaluate_single_monster(
         or monster_choice.get("template_id")
         or monster_choice.get("name"),
         "monster_name": monster_choice.get("monster_name") or monster_choice.get("name"),
+        "player_cards": _feedback_card_labels(player.placements),
+        "monster_cards": _feedback_card_labels(monster.placements),
         "support_coverage": support,
         "unsupported_cards": unsupported_cards,
         "unsupported_skills": unsupported_skills,
@@ -6428,8 +7003,12 @@ def _unsupported_effects_for_cards(cards: list[PlacedCard], side: str) -> list[d
             trigger = get_field(row, "Trigger", default={}) or {}
             action_nodes = expand_action_nodes(action)
             trigger_type = type_name(trigger)
+            if _noncombat_unsupported_trigger(trigger_type):
+                continue
             for action_path, action_node in action_nodes:
                 action_type = type_name(action_node)
+                if action_type in NONCOMBAT_UNSUPPORTED_ACTIONS:
+                    continue
                 if action_type and action_type not in SUPPORTED_ACTIONS:
                     unsupported.append(
                         {
@@ -6442,7 +7021,7 @@ def _unsupported_effects_for_cards(cards: list[PlacedCard], side: str) -> list[d
                         }
                     )
                 unsupported_attr = _unsupported_modified_attribute(action_node)
-                if unsupported_attr:
+                if unsupported_attr and not _noncombat_unsupported_attribute(unsupported_attr):
                     unsupported.append(
                         {
                             "side": side,
@@ -6479,6 +7058,15 @@ def _unsupported_effects_for_cards(cards: list[PlacedCard], side: str) -> list[d
 
 def _simulation_card_type(card: PlacedCard) -> str:
     return "skill" if is_skill_card(card) else "item"
+
+
+def _noncombat_unsupported_trigger(trigger_type: str) -> bool:
+    return str(trigger_type or "") in NONCOMBAT_UNSUPPORTED_TRIGGERS
+
+
+def _noncombat_unsupported_attribute(attribute_type: str) -> bool:
+    normalized = _normalize_battle_attribute(attribute_type)
+    return normalized in NONCOMBAT_UNSUPPORTED_ATTRIBUTES or str(attribute_type or "") in NONCOMBAT_UNSUPPORTED_ATTRIBUTES
 
 
 def _unsupported_modified_attribute(action_node: dict[str, Any]) -> str:
@@ -6626,6 +7214,15 @@ def _optional_float(value: Any) -> float | None:
 
 def _card_name(card: PlacedCard) -> str:
     return str(card.card.get("name") or card.card.get("internal_name") or card.placement_id)
+
+
+def _feedback_card_labels(cards: list[PlacedCard]) -> list[str]:
+    labels: list[str] = []
+    for card in targetable_cards(cards):
+        label = card_label(card)
+        tier = str(card.tier or effective_tier(card) or "")
+        labels.append(f"{label} [{tier}]" if tier else label)
+    return labels
 
 
 def _dedupe(values: list[Any]) -> list[Any]:
