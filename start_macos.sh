@@ -48,7 +48,8 @@ STATE_PATH="$RUNTIME_DIR/game_state.json"
 HELPER_LOG="$RUNTIME_DIR/bazaarhelper.log"
 HELPER_PID="$RUNTIME_DIR/bazaarhelper.pid"
 HOST=127.0.0.1
-PORT=${BAZAAR_HELPER_PORT:-8765}
+PORT=${BAZAAR_HELPER_PORT:-}
+PORT_SOURCE=
 
 fail() {
     printf '%s\n' "start_macos.sh: $*" >&2
@@ -74,6 +75,45 @@ PYTHON_BIN=$(find_python) || fail "Python 3.10+ is required. Install it with: br
 import sys
 raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
 PY
+
+configured_helper_port() {
+    "$PYTHON_BIN" - "$PLUGIN_CONFIG" <<'PY'
+from pathlib import Path
+import sys
+from urllib.parse import urlparse
+
+path = Path(sys.argv[1])
+if not path.exists():
+    raise SystemExit(1)
+
+for raw_line in path.read_text(encoding="utf-8").splitlines():
+    if "=" not in raw_line:
+        continue
+    key, value = (part.strip() for part in raw_line.split("=", 1))
+    if key != "HelperBaseUrl":
+        continue
+    parsed = urlparse(value)
+    if parsed.hostname not in {"127.0.0.1", "localhost"} or parsed.port is None:
+        raise SystemExit(1)
+    print(parsed.port)
+    raise SystemExit(0)
+
+raise SystemExit(1)
+PY
+}
+
+if [ -n "${BAZAAR_HELPER_PORT:-}" ]; then
+    PORT=$BAZAAR_HELPER_PORT
+    PORT_SOURCE=environment
+else
+    PORT=$(configured_helper_port || true)
+    if [ -n "$PORT" ]; then
+        PORT_SOURCE=config
+    else
+        PORT=8765
+        PORT_SOURCE=default
+    fi
+fi
 
 [ -d "$GAME_APP" ] || fail "Game app not found: $GAME_APP"
 [ -d "$BEPINEX_ROOT" ] || fail "BepInEx not found: $BEPINEX_ROOT"
@@ -169,46 +209,18 @@ raise SystemExit("No available local port found.")
 PY
 }
 
-find_healthy_helper_port() {
-    "$PYTHON_BIN" - "$HOST" "$1" <<'PY'
-import json
-import sys
-from urllib.request import urlopen
-
-host = sys.argv[1]
-start = int(sys.argv[2])
-for port in range(start, start + 20):
-    try:
-        with urlopen(f"http://{host}:{port}/", timeout=0.5) as response:
-            payload = json.load(response)
-    except Exception:
-        continue
-    if payload.get("ok") and payload.get("mode") == "api-only":
-        print(port)
-        raise SystemExit(0)
-raise SystemExit(1)
-PY
-}
-
 helper_already_running=0
 if helper_healthy; then
     helper_already_running=1
 elif port_is_bound; then
     if stop_stale_helper_on_port; then
         printf '%s\n' "Restarting BazaarHelper on http://$HOST:$PORT"
-    elif [ -n "${BAZAAR_HELPER_PORT:-}" ]; then
-        fail "Configured BAZAAR_HELPER_PORT=$PORT is occupied by a different service."
+    elif [ "$PORT_SOURCE" != default ]; then
+        fail "Configured BazaarHelper port $PORT is occupied by a different service. Choose another BAZAAR_HELPER_PORT explicitly."
     else
-        healthy_helper_port=$(find_healthy_helper_port "$((PORT + 1))" || true)
-        if [ -n "$healthy_helper_port" ]; then
-            PORT=$healthy_helper_port
-            helper_already_running=1
-            printf '%s\n' "Port 8765 is occupied by a different service; reusing BazaarHelper at http://$HOST:$PORT."
-        else
-            PORT=$(find_available_port "$((PORT + 1))") \
-                || fail "Port $PORT is occupied and no fallback port from $((PORT + 1)) to $((PORT + 20)) is available."
-            printf '%s\n' "Port 8765 is occupied by a different service; using http://$HOST:$PORT instead."
-        fi
+        PORT=$(find_available_port "$((PORT + 1))") \
+            || fail "Port $PORT is occupied and no fallback port from $((PORT + 1)) to $((PORT + 20)) is available."
+        printf '%s\n' "Port 8765 is occupied by a different service; using http://$HOST:$PORT instead."
     fi
 fi
 
