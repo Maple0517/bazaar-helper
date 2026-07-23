@@ -169,6 +169,27 @@ raise SystemExit("No available local port found.")
 PY
 }
 
+find_healthy_helper_port() {
+    "$PYTHON_BIN" - "$HOST" "$1" <<'PY'
+import json
+import sys
+from urllib.request import urlopen
+
+host = sys.argv[1]
+start = int(sys.argv[2])
+for port in range(start, start + 20):
+    try:
+        with urlopen(f"http://{host}:{port}/", timeout=0.5) as response:
+            payload = json.load(response)
+    except Exception:
+        continue
+    if payload.get("ok") and payload.get("mode") == "api-only":
+        print(port)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 helper_already_running=0
 if helper_healthy; then
     helper_already_running=1
@@ -178,9 +199,16 @@ elif port_is_bound; then
     elif [ -n "${BAZAAR_HELPER_PORT:-}" ]; then
         fail "Configured BAZAAR_HELPER_PORT=$PORT is occupied by a different service."
     else
-        PORT=$(find_available_port "$((PORT + 1))") \
-            || fail "Port $PORT is occupied and no fallback port from $((PORT + 1)) to $((PORT + 20)) is available."
-        printf '%s\n' "Port 8765 is occupied by a different service; using http://$HOST:$PORT instead."
+        healthy_helper_port=$(find_healthy_helper_port "$((PORT + 1))" || true)
+        if [ -n "$healthy_helper_port" ]; then
+            PORT=$healthy_helper_port
+            helper_already_running=1
+            printf '%s\n' "Port 8765 is occupied by a different service; reusing BazaarHelper at http://$HOST:$PORT."
+        else
+            PORT=$(find_available_port "$((PORT + 1))") \
+                || fail "Port $PORT is occupied and no fallback port from $((PORT + 1)) to $((PORT + 20)) is available."
+            printf '%s\n' "Port 8765 is occupied by a different service; using http://$HOST:$PORT instead."
+        fi
     fi
 fi
 
