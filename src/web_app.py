@@ -3354,69 +3354,62 @@ def analyze_payload(
         "cache_hit": False,
     }
 
-    if (
-        response["recommendations"]
-        or build_analysis.get("candidate_cards")
-    ):
-        ai_results: list[dict[str, Any]] = []
-        ai_rule_recommendations = result.recommendations
-        if top:
-            ai_rule_recommendations = analyze_game_state(
-                data,
-                state,
-                top=None,
-            ).recommendations
+    ai_results: list[dict[str, Any]] = []
+    ai_rule_recommendations = result.recommendations
+    if top:
+        ai_rule_recommendations = analyze_game_state(
+            data,
+            state,
+            top=None,
+        ).recommendations
 
-        for raw_item in ai_rule_recommendations:
-            display_item = summarize_recommendation(data, raw_item)
-            item = dict(raw_item)
+    for raw_item in ai_rule_recommendations:
+        display_item = summarize_recommendation(data, raw_item)
+        item = dict(raw_item)
 
-            # AI 使用展示层修正后的规则参考，但仍会拿到全部当前选项。
-            item["recommendation"] = display_item.get(
-                "recommendation",
-                raw_item.get("recommendation"),
-            )
-
-            display_reasons = display_item.get("reasons", [])
-            if isinstance(display_reasons, list) and display_reasons:
-                item["reasons"] = display_reasons
-            for field_name in (
-                "event_rule_status",
-                "child_options",
-                "best_followup_summary",
-                "best_followup_display",
-                "event_display_name",
-            ):
-                if field_name in display_item:
-                    item[field_name] = display_item[field_name]
-
-            ai_results.append(item)
-
-        guide_context = retrieve_guides_for_ai(
-            data=data,
-            state=state,
-            build_analysis=build_analysis,
-            recommendations=ai_results,
+        # AI 使用展示层修正后的规则参考，但仍会拿到全部当前选项。
+        item["recommendation"] = display_item.get(
+            "recommendation",
+            raw_item.get("recommendation"),
         )
-        ai_payload = compact_recommendations(
-            data=data,
-            hero=state.hero,
-            build_name=state.build,
-            current_day=state.day,
-            owned_cards=state.owned_cards,
-            results=ai_results,
-            current_gold=state.gold,
-            current_shop=state.effective_shop,
-            build_analysis=build_analysis,
-            guide_context=guide_context,
-            state_context=response["state"],
-        )
-        remember_ai_payload_cache(cache_key, ai_payload)
 
-    if include_ai and (
-        response["recommendations"]
-        or build_analysis.get("candidate_cards")
-    ):
+        display_reasons = display_item.get("reasons", [])
+        if isinstance(display_reasons, list) and display_reasons:
+            item["reasons"] = display_reasons
+        for field_name in (
+            "event_rule_status",
+            "child_options",
+            "best_followup_summary",
+            "best_followup_display",
+            "event_display_name",
+        ):
+            if field_name in display_item:
+                item[field_name] = display_item[field_name]
+
+        ai_results.append(item)
+
+    guide_context = retrieve_guides_for_ai(
+        data=data,
+        state=state,
+        build_analysis=build_analysis,
+        recommendations=ai_results,
+    )
+    ai_payload = compact_recommendations(
+        data=data,
+        hero=state.hero,
+        build_name=state.build,
+        current_day=state.day,
+        owned_cards=state.owned_cards,
+        results=ai_results,
+        current_gold=state.gold,
+        current_shop=state.effective_shop,
+        build_analysis=build_analysis,
+        guide_context=guide_context,
+        state_context=response["state"],
+    )
+    remember_ai_payload_cache(cache_key, ai_payload)
+
+    if include_ai:
         try:
             response["ai_analysis"] = analyze_with_ai(ai_payload)
             AI_ANALYSIS_CACHE[cache_key] = response["ai_analysis"]

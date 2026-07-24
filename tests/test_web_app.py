@@ -413,6 +413,27 @@ class WebAppResilienceTests(unittest.TestCase):
         self.assertIn("recommendations", response)
         self.assertEqual(response["ai_error"], "bad ai")
 
+    def test_ai_analysis_runs_without_actionable_recommendations(self) -> None:
+        web_app.ANALYSIS_CACHE.clear()
+        web_app.AI_PAYLOAD_CACHE.clear()
+        web_app.AI_ANALYSIS_CACHE.clear()
+        data = load_all_data(DATA_DIR)
+        payload = {
+            "source": "bepinex",
+            "hero": "Vanessa",
+            "day": 3,
+            "event_options": [],
+            "owned_cards": [],
+            "visible_cards": [],
+        }
+
+        with patch.object(web_app, "analyze_with_ai", return_value="state advice") as ai:
+            response = web_app.analyze_payload(data, payload, top=3, include_ai=True)
+
+        self.assertEqual(response["recommendations"], [])
+        self.assertEqual(response["ai_analysis"], "state advice")
+        ai.assert_called_once()
+
     def test_cached_ai_analysis_failure_does_not_fail_analysis(self) -> None:
         web_app.AI_PAYLOAD_CACHE.clear()
         web_app.AI_ANALYSIS_CACHE.clear()
